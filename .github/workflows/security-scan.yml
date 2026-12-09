@@ -1,0 +1,162 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+# Least privilege by default; jobs that publish SARIF ask for more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to full commit SHAs, not tags. Tags can be moved:
+# in March 2026 most aquasecurity/trivy-action tags were repointed to malicious
+# commits, so a pipeline using `@v0.x` would have run attacker code.
+
+jobs:
+  trivy:
+    name: Trivy - container image scan (SCA)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to the Security tab
+    env:
+      IMAGE: myapp:${{ github.sha }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE" .
+
+      # One scan, full report. The pass/fail decision is made in the last step,
+      # so every report below is produced even when the gate fails.
+      - name: Run Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln
+          vuln-type: os,library
+          format: json
+          output: trivy-results.json
+          exit-code: '0'
+          version: v0.77.0
+
+      - name: Show Trivy report
+        run: |
+          trivy convert --format table trivy-results.json | tee trivy-results.txt
+          trivy convert --format sarif --output trivy-results.sarif trivy-results.json
+
+      - name: Write Trivy summary
+        run: |
+          {
+            echo "## Trivy - image \`$IMAGE\`"
+            echo
+            echo "| Target | Critical | High | Medium | Low | Unknown |"
+            echo "|---|---:|---:|---:|---:|---:|"
+            jq -r '.Results[]
+              | (.Vulnerabilities // [] | map(.Severity)) as $s
+              | [ .Target,
+                  ($s | map(select(. == "CRITICAL")) | length),
+                  ($s | map(select(. == "HIGH")) | length),
+                  ($s | map(select(. == "MEDIUM")) | length),
+                  ($s | map(select(. == "LOW")) | length),
+                  ($s | map(select(. == "UNKNOWN")) | length) ]
+              | "| " + (map(tostring) | join(" | ")) + " |"' trivy-results.json
+            echo
+            echo "Full table: see the *Show Trivy report* step log or the \`trivy-report\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy SARIF to GitHub Security tab
+        if: ${{ !cancelled() }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+      - name: Upload Trivy reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: |
+            trivy-results.json
+            trivy-results.txt
+            trivy-results.sarif
+
+      # Security gate: fail the build when the image has any CRITICAL vulnerability.
+      - name: Fail on CRITICAL vulnerabilities
+        run: |
+          trivy convert --format table --severity CRITICAL --exit-code 1 \
+            trivy-results.json
+
+  semgrep:
+    name: Semgrep - SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to the Security tab
+    container:
+      image: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # --error makes the job fail when any finding is reported.
+      # Vendored third-party JS is excluded in .semgrepignore.
+      - name: Run Semgrep SAST
+        run: |
+          semgrep scan \
+            --config p/security-audit \
+            --config p/java \
+            --config p/dockerfile \
+            --config p/secrets \
+            --metrics=off \
+            --error \
+            --text \
+            --json-output=semgrep-results.json \
+            --sarif-output=semgrep-results.sarif
+
+      - name: Write Semgrep summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("semgrep-results.json"))
+          r = d["results"]
+          print("## Semgrep - SAST")
+          print()
+          print(f"Findings: **{len(r)}**")
+          if r:
+              print()
+              print("| Severity | Rule | Location |")
+              print("|---|---|---|")
+              for f in r:
+                  print(f'| {f["extra"]["severity"]} | `{f["check_id"]}` | `{f["path"]}:{f["start"]["line"]}` |')
+          EOF
+
+      - name: Upload Semgrep SARIF to GitHub Security tab
+        if: ${{ !cancelled() }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep-results.sarif
+          category: semgrep
+
+      - name: Upload Semgrep reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: |
+            semgrep-results.json
+            semgrep-results.sarif
