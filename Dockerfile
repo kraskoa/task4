@@ -13,10 +13,15 @@ COPY pom.xml /app
 RUN mvn clean install -DskipTests
 
 # ---- Deploy Stage ----
-FROM openjdk:11-jdk-slim
+# openjdk:11-jdk-slim was removed from Docker Hub; eclipse-temurin is the maintained replacement
+FROM eclipse-temurin:11-jre
 
 # Copy the built JAR from the build stage
 COPY --from=build /app/target/thymeleaf-0.0.1-SNAPSHOT.jar /app.jar
+
+# Run as an unprivileged user instead of root
+RUN groupadd --system app && useradd --system --gid app --no-create-home app
+USER app
 
 # Run the application
 ENTRYPOINT ["java", "-jar", "/app.jar"]

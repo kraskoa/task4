@@ -1,0 +1,7 @@
+# Third-party front-end libraries vendored into the app. They are not our code,
+# so SAST findings there are noise; known CVEs in dependencies are SCA's job (Trivy).
+src/main/resources/static/vendors/
+
+# Build output and IDE files
+target/
+.idea/
